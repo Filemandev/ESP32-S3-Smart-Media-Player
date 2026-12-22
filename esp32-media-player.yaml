@@ -1,0 +1,415 @@
+# ESP32-S3 Smart Media Player
+# Adapted from the user's working configuration; review release checklist before flashing.
+substitutions:
+  name: esp32-media-player
+  friendly_name: ESP32 Media Player
+  led_gpio_pin: GPIO48
+  sample_rate: "48000"
+  # Change this to the actual media player entity in Home Assistant.
+  ha_media_player_entity: media_player.REPLACE_WITH_YOUR_ENTITY
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  build_flags:
+    - -DBOARD_HAS_PSRAM
+
+esp32:
+  variant: esp32s3
+  board: esp32-s3-devkitc1-n16r8
+  cpu_frequency: 240MHz
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    version: recommended
+    sdkconfig_options:
+      CONFIG_BT_ENABLED: "n"
+      CONFIG_ESP_WIFI_TASK_CORE_ID: "0"
+      CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
+      CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY: "y"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+logger:
+api:
+  encryption:
+    key: !secret api_encryption_key
+  reboot_timeout: 0s
+  on_client_connected:
+    - delay: 2s
+    - if:
+        condition:
+          binary_sensor.is_off: plug_detection
+        then:
+          - logger.log: "Booted without audio plug"
+          - script.execute: delayed_sleep
+  actions:
+    - action: enter_deep_sleep
+      then:
+        - script.execute: safe_deep_sleep
+    - action: delayed_deep_sleep
+      then:
+        - script.execute: delayed_sleep
+ota:
+  - platform: esphome
+    encryption:
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ESP32 Media Player Fallback
+    password: !secret fallback_ap_password
+  output_power: 8.5dB
+  power_save_mode: NONE
+network:
+  enable_high_performance: false
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+captive_portal:
+i2c:
+  sda: GPIO8
+  scl: GPIO9
+  frequency: 400kHz
+font:
+  - file: "gfonts://Roboto"
+    id: font_klein
+    size: 14
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Roboto"
+    id: font_groot
+    size: 24
+  - file: "gfonts://Roboto"
+    id: font_middel
+    size: 18
+globals:
+  - id: pos_tijd
+    type: uint32_t
+    initial_value: '0'
+display:
+  - platform: ssd1306_i2c
+    model: SSD1306_128X64
+    address: 0x3c
+    update_interval: 100ms
+    lambda: |-
+      auto *mp = id(external_media_player);
+      auto regel = [&](int y, const std::string &t) {
+        int x1, y1, w, h;
+        it.get_text_bounds(0, 0, t.c_str(), id(font_klein), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+        if (w <= 128) {
+          it.print(64, y, id(font_klein), TextAlign::TOP_CENTER, t.c_str());
+        } else {
+          int lus = w + 30;
+          int offset = (millis() / 40) % lus;
+          it.print(-offset, y, id(font_klein), t.c_str());
+          it.print(lus - offset, y, id(font_klein), t.c_str());
+        }
+      };
+      auto geldig = [](const std::string &s) {
+        return !s.empty() && s != "None" && s != "unknown";
+      };
+      std::string titel = id(media_titel).state;
+      std::string artiest = id(media_artiest).state;
+      bool speelt = mp->state == media_player::MEDIA_PLAYER_STATE_PLAYING;
+      bool pauze = mp->state == media_player::MEDIA_PLAYER_STATE_PAUSED;
+      if (mp->is_muted()) regel(0, "Muted");
+      else if (mp->state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING) regel(0, "Announcement");
+      else if ((speelt || pauze) && geldig(titel)) {
+        if (geldig(artiest)) regel(0, artiest);
+        else regel(0, speelt ? "Playing" : "Paused");
+        regel(15, titel);
+      } else regel(0, speelt ? "Playing" : pauze ? "Paused" : "Ready");
+      float duur = id(media_duur).state;
+      float pos = id(media_positie).state;
+      if ((speelt || pauze) && !std::isnan(duur) && !std::isnan(pos) && duur > 0) {
+        if (speelt) pos += (millis() - id(pos_tijd)) / 1000.0f;
+        if (pos > duur) pos = duur;
+        it.rectangle(0, 33, 128, 5);
+        it.filled_rectangle(1, 34, (int)(pos / duur * 126), 3);
+        int p = (int)pos, d = (int)duur;
+        it.printf(0, 37, id(font_klein), "%d:%02d", p / 60, p % 60);
+        it.printf(128, 37, id(font_klein), TextAlign::TOP_RIGHT, "%d:%02d", d / 60, d % 60);
+      }
+      int vol = (int)(mp->volume * 100 + 0.5f);
+      static int vorig_vol = -1;
+      static bool vorig_mute = false;
+      static uint32_t gewijzigd = 0;
+      static bool tonen = false;
+      if (vorig_vol >= 0 && (vol != vorig_vol || mp->is_muted() != vorig_mute)) {
+        gewijzigd = millis();
+        tonen = true;
+      }
+      vorig_vol = vol;
+      vorig_mute = mp->is_muted();
+      if (tonen && millis() - gewijzigd > 3000) tonen = false;
+      if (tonen || !(speelt || pauze) || !geldig(artiest)) {
+        it.printf(0, 49, id(font_klein), "%d%%", vol);
+        it.rectangle(40, 53, 88, 9);
+        it.filled_rectangle(42, 55, vol * 84 / 100, 5);
+      }
+text_sensor:
+  - platform: homeassistant
+    id: media_titel
+    entity_id: ${ha_media_player_entity}
+    attribute: media_title
+  - platform: homeassistant
+    id: media_artiest
+    entity_id: ${ha_media_player_entity}
+    attribute: media_artist
+  - platform: homeassistant
+    id: media_positie_update
+    entity_id: ${ha_media_player_entity}
+    attribute: media_position_updated_at
+    on_value:
+      - lambda: id(pos_tijd) = millis();
+i2s_audio:
+  - id: i2s_out
+    i2s_lrclk_pin: GPIO15
+    i2s_bclk_pin: GPIO17
+speaker:
+  - platform: i2s_audio
+    id: i2s_audio_speaker
+    i2s_audio_id: i2s_out
+    sample_rate: ${sample_rate}
+    i2s_dout_pin: GPIO16
+    bits_per_sample: 16bit
+    dac_type: external
+    channel: stereo
+    timeout: never
+    buffer_duration: 100ms
+  - platform: mixer
+    id: mixer_speaker_id
+    output_speaker: i2s_audio_speaker
+    source_speakers:
+      - id: media_spk_mixer_input
+        buffer_duration: 100ms
+        timeout: never
+      - id: announcement_spk_mixer_input
+        buffer_duration: 100ms
+        timeout: never
+    num_channels: 2
+    task_stack_in_psram: false
+  - platform: resampler
+    id: media_resampling_speaker
+    output_speaker: media_spk_mixer_input
+    sample_rate: ${sample_rate}
+    bits_per_sample: 16
+    buffer_duration: 100ms
+    task_stack_in_psram: true
+  - platform: resampler
+    id: announcement_resampling_speaker
+    output_speaker: announcement_spk_mixer_input
+    sample_rate: ${sample_rate}
+    bits_per_sample: 16
+    buffer_duration: 100ms
+    task_stack_in_psram: true
+sendspin:
+  id: sendspin_hub
+  task_stack_in_psram: false
+media_source:
+  - platform: audio_http
+    id: http_announcement_source
+    buffer_size: 250000
+    task_stack_in_psram: false
+  - platform: audio_http
+    id: http_media_source
+    buffer_size: 500000
+    task_stack_in_psram: false
+  - platform: sendspin
+    id: sendspin_media_source
+    sample_rate: ${sample_rate}
+    buffer_size: 250000
+    task_stack_in_psram: false
+    decode_memory: psram
+media_player:
+  - platform: sendspin
+    id: sendspin_group_media_player
+  - platform: speaker_source
+    name: ""
+    id: external_media_player
+    internal: false
+    media_pipeline:
+      speaker: media_resampling_speaker
+      format: FLAC
+      sample_rate: ${sample_rate}
+      num_channels: 2
+      sources:
+        - http_media_source
+        - sendspin_media_source
+    announcement_pipeline:
+      speaker: announcement_resampling_speaker
+      format: FLAC
+      sample_rate: ${sample_rate}
+      num_channels: 1
+      sources:
+        - http_announcement_source
+    volume_increment: 0.01
+    volume_initial: 0.80
+    volume_min: 0.04
+    volume_max: 0.96
+    on_announcement:
+      - mixer_speaker.apply_ducking:
+          id: media_spk_mixer_input
+          decibel_reduction: 40
+          duration: 0.2s
+    on_state:
+      - if:
+          condition:
+            not:
+              media_player.is_announcing: external_media_player
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_spk_mixer_input
+                decibel_reduction: 0
+                duration: 1.0s
+      - script.execute: update_led
+sensor:
+  - platform: rotary_encoder
+    id: volume_knop
+    pin_a:
+      number: GPIO4
+      mode: INPUT_PULLUP
+    pin_b:
+      number: GPIO5
+      mode: INPUT_PULLUP
+    on_clockwise:
+      - media_player.volume_up: external_media_player
+    on_anticlockwise:
+      - media_player.volume_down: external_media_player
+  - platform: homeassistant
+    id: media_positie
+    entity_id: ${ha_media_player_entity}
+    attribute: media_position
+    on_value:
+      - lambda: id(pos_tijd) = millis();
+  - platform: homeassistant
+    id: media_duur
+    entity_id: ${ha_media_player_entity}
+    attribute: media_duration
+  - platform: template
+    name: SRAM Free
+    id: sram_free
+    unit_of_measurement: kB
+    icon: mdi:memory
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    name: PSRAM Free
+    id: psram_free
+    unit_of_measurement: MB
+    icon: mdi:database-import
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    name: IRAM Free
+    id: iram_free
+    unit_of_measurement: kB
+    icon: mdi:code-braces
+    state_class: measurement
+  - platform: template
+    name: Max Allocatable Block
+    id: max_block
+    unit_of_measurement: kB
+    icon: mdi:puzzle
+    state_class: measurement
+interval:
+  - interval: 15s
+    then:
+      - lambda: |-
+          float s_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0;
+          id(sram_free).publish_state(s_free);
+          float p_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024.0 / 1024.0;
+          id(psram_free).publish_state(p_free);
+          float i_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT) / 1024.0;
+          id(iram_free).publish_state(i_free);
+          float m_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024.0;
+          id(max_block).publish_state(m_block);
+          ESP_LOGD("monitor", "SRAM: %.1fkB, PSRAM: %.2fMB, MaxBlock: %.1fkB", s_free, p_free, m_block);
+binary_sensor:
+  - platform: gpio
+    id: mute_knop
+    pin:
+      number: GPIO6
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - if:
+          condition:
+            media_player.is_muted: external_media_player
+          then:
+            - media_player.unmute: external_media_player
+          else:
+            - media_player.mute: external_media_player
+  - platform: gpio
+    pin:
+      number: GPIO11
+      mode: INPUT_PULLUP
+      allow_other_uses: true
+    name: Plug Detection
+    id: plug_detection
+    filters:
+      - delayed_on: 100ms
+      - delayed_off: 100ms
+    on_press:
+      - logger.log: Audio plug plugged in
+      - script.stop: delayed_sleep
+    on_release:
+      - logger.log: Audio plug unplugged
+      - script.execute: delayed_sleep
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    pin: ${led_gpio_pin}
+    num_leds: 1
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+deep_sleep:
+  id: ds_config
+  wakeup_pin:
+    - pin:
+        number: GPIO11
+        allow_other_uses: true
+      wakeup_pin_mode: IGNORE
+script:
+  - id: safe_deep_sleep
+    mode: single
+    then:
+      - media_player.stop: external_media_player
+      - deep_sleep.enter: ds_config
+  - id: delayed_sleep
+    mode: restart
+    then:
+      - logger.log: 10 minutes countdown to enter deep sleep
+      - delay: 10min
+      - script.execute: safe_deep_sleep
+  - id: update_led
+    mode: restart
+    then:
+      - if:
+          condition:
+            media_player.is_muted: external_media_player
+          then:
+            - light.turn_on: {id: status_led, brightness: 20%, red: 100%, green: 0%, blue: 0%}
+          else:
+            - if:
+                condition:
+                  media_player.is_announcing: external_media_player
+                then:
+                  - light.turn_on: {id: status_led, brightness: 20%, red: 0%, green: 0%, blue: 100%}
+                else:
+                  - if:
+                      condition:
+                        media_player.is_playing: external_media_player
+                      then:
+                        - light.turn_on: {id: status_led, brightness: 20%, red: 0%, green: 100%, blue: 0%}
+                      else:
+                        - light.turn_off: status_led
