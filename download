@@ -1,9 +1,0 @@
-secrets.yaml
-**/secrets.yaml
-.esphome/
-.pio/
-.vscode/
-*.bin
-*.elf
-*.map
-.DS_Store
